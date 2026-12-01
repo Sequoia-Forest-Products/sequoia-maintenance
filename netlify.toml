@@ -5,3 +5,11 @@
   from = "/*"
   to = "/index.html"
   status = 200
+
+[functions]
+  node_bundler = "esbuild"
+  external_node_modules = ["nodemailer"]
+
+# Regulatory Checklist reminder emails — daily at 14:00 UTC (6 AM PST / 7 AM PDT)
+[functions."regulatory-reminders"]
+  schedule = "0 14 * * *"
