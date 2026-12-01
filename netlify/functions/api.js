@@ -1,5 +1,6 @@
 // SFP Maintenance System — Netlify Function
 import crypto from "crypto";
+import { sendTest as sendRegulatoryTest } from "../shared/regulatory-reminders.js";
 const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbySWpkDC8MJ0-2VBtPVRptP-jCpT_yBcD92s874XfAQMg03a4zUyNizpEIh9PECkDOx/exec";
 const ANTHROPIC_KEY   = process.env.ANTHROPIC_API_KEY;
 
@@ -238,6 +239,12 @@ export const handler = async (event) => {
       const { base64 } = JSON.parse(event.body || "{}");
       const items = await extractPassDownItems(base64);
       return json(200, { items });
+    }
+
+    // Regulatory Checklist: send a test reminder email (signed-in users only)
+    if (action === "regTestEmail" && event.httpMethod === "POST") {
+      await verifyUser(event);
+      return json(200, await sendRegulatoryTest());
     }
 
     // Machine documents in Google Drive (signed-in users only)

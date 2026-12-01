@@ -184,6 +184,9 @@ const DEFAULT_SETTINGS = {
     emails: [],
     threshold: 4,
   },
+  regulatory: {
+    emails: [],
+  },
 };
 
 // ─── SEED DATA (PM Register - 25 machines) ────────────────────────────────────
@@ -2347,6 +2350,33 @@ function SettingsPanel({settings, onSave, onClose, onRenameTeamMember}) {
       return {...p, escalation:{...esc, emails:esc.emails.filter(e=>e!==email)}};
     });
   };
+  const regulatory = s.regulatory || DEFAULT_SETTINGS.regulatory;
+  const [newRegEmail, setNewRegEmail] = useState("");
+  const [testState,   setTestState]   = useState("");
+  const addRegEmail = () => {
+    const email = newRegEmail.trim();
+    if(!email) return;
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { alert("Enter a valid email address."); return; }
+    setS(p=>{
+      const r = p.regulatory || DEFAULT_SETTINGS.regulatory;
+      return r.emails.includes(email) ? p : {...p, regulatory:{...r, emails:[...r.emails, email]}};
+    });
+    setNewRegEmail("");
+  };
+  const removeRegEmail = (email) => setS(p=>{
+    const r = p.regulatory || DEFAULT_SETTINGS.regulatory;
+    return {...p, regulatory:{...r, emails:r.emails.filter(e=>e!==email)}};
+  });
+  const sendRegTest = async () => {
+    // The server reads recipients from saved settings, so save first
+    onSave(s, {keepOpen:true});
+    setTestState("Sending…");
+    try {
+      await new Promise(r=>setTimeout(r,800));
+      const r = await docsApi("regTestEmail", {});
+      setTestState(`✓ Test sent to ${(r.to||[]).join(", ")}`);
+    } catch(e) { setTestState("⚠ "+e.message); }
+  };
   const setEscalationThreshold = (v) => {
     setS(p=>{
       const esc = p.escalation || DEFAULT_SETTINGS.escalation;
@@ -2432,6 +2462,37 @@ function SettingsPanel({settings, onSave, onClose, onRenameTeamMember}) {
         <div style={{display:"flex",gap:6,marginTop:6}}>
           <Input value={newEmail} onChange={e=>setNewEmail(e.target.value)} placeholder="name@sequoiafp.com"/>
           <Btn variant="secondary" onClick={addEscalationEmail} style={{whiteSpace:"nowrap"}}>+ Add</Btn>
+        </div>
+      </div>
+
+      <div style={{marginBottom:20}}>
+        <div style={{fontWeight:700,fontSize:13,color:B.text,marginBottom:4,...sf}}>Regulatory Reminders</div>
+        <div style={{color:B.muted,fontSize:11,marginBottom:12,...sf}}>
+          Emailed daily around 6 AM when a Regulatory Checklist item reaches its reminder date,
+          and again on the due date, repeating weekly while it's overdue, until someone clicks ✓ Filed.
+        </div>
+        <div style={{color:B.textDim,fontSize:10,fontWeight:700,textTransform:"uppercase",
+          letterSpacing:1,marginBottom:8,...sf}}>Recipients</div>
+        {regulatory.emails.length===0 && (
+          <div style={{color:B.muted,fontSize:12,marginBottom:8,...sf}}>No recipients added yet.</div>
+        )}
+        {regulatory.emails.map(email=>(
+          <div key={email} style={{display:"flex",justifyContent:"space-between",
+            alignItems:"center",padding:"6px 10px",background:B.surface2,
+            borderRadius:4,marginBottom:4}}>
+            <span style={{fontSize:13,color:B.text,...sf}}>{email}</span>
+            <button onClick={()=>removeRegEmail(email)}
+              style={{background:"none",border:"none",color:B.brick,cursor:"pointer",fontSize:12,...sf}}>✕</button>
+          </div>
+        ))}
+        <div style={{display:"flex",gap:6,marginTop:6}}>
+          <Input value={newRegEmail} onChange={e=>setNewRegEmail(e.target.value)} placeholder="name@sequoiafp.com"/>
+          <Btn variant="secondary" onClick={addRegEmail} style={{whiteSpace:"nowrap"}}>+ Add</Btn>
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:10,marginTop:10}}>
+          <Btn variant="teal" onClick={sendRegTest} disabled={!regulatory.emails.length||testState==="Sending…"}
+            style={{whiteSpace:"nowrap"}}>✉ Send test email</Btn>
+          {testState && <span style={{fontSize:12,color:testState.startsWith("⚠")?B.brick:B.teal,...sf}}>{testState}</span>}
         </div>
       </div>
 
@@ -2804,7 +2865,7 @@ export default function App({user, idToken, accessToken}) {
       {showAddTask  && <TaskForm task={null} settings={safeSettings} pmItems={pmItems} onSave={saveTask} onClose={()=>setShowAddTask(false)}/>}
       {editTask     && <TaskForm task={editTask} settings={safeSettings} pmItems={pmItems} onSave={saveTask} onClose={()=>setEditTask(null)}/>}
       {scheduleTask && <ScheduleModal task={scheduleTask} settings={safeSettings} onSave={saveSchedule} onClose={()=>setScheduleTask(null)}/>}
-      {showSettings && <SettingsPanel settings={safeSettings} onSave={s=>{setSettings(s);setShowSettings(false);}} onClose={()=>setShowSettings(false)} onRenameTeamMember={renameTeamMember}/>}
+      {showSettings && <SettingsPanel settings={safeSettings} onSave={(s,opts)=>{setSettings(s); if(!opts?.keepOpen) setShowSettings(false);}} onClose={()=>setShowSettings(false)} onRenameTeamMember={renameTeamMember}/>}
     </div>
   );
 }
