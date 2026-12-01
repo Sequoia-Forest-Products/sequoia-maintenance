@@ -1,6 +1,6 @@
 // build-bust-v3-1783103048.2133203
 import React, { useState, useEffect, useCallback, useRef } from "react";
-import { db } from "./supabase.js";
+import { db, filingFromRow } from "./supabase.js";
 
 // ─── BRAND ───────────────────────────────────────────────────────────────────
 const B = {
@@ -1343,6 +1343,225 @@ function ComplianceView({tasks, setTasks, onEdit}) {
   );
 }
 
+// ─── REGULATORY CHECKLIST ────────────────────────────────────────────────────
+// Recurring permits, filings, certifications and payments (moved here from the
+// "Compliance Reporting Checklist" Google Sheet). Stored in Supabase regulatory_filings.
+const CADENCE_MONTHS = { Monthly:1, Quarterly:3, "Semi-Annual":6, Annual:12, Biennial:24, "One-time":0 };
+const addMonths = (s, n) => {
+  if(!s) return "";
+  const [y,m,d] = s.split("-").map(Number);
+  const last = new Date(y, m-1+n+1, 0).getDate();           // clamp e.g. Jan 31 → Feb 28
+  const dt = new Date(y, m-1+n, Math.min(d,last));
+  return `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,"0")}-${String(dt.getDate()).padStart(2,"0")}`;
+};
+const daysBetween = (a, b) => Math.round((new Date(b+"T00:00:00")-new Date(a+"T00:00:00"))/86400000);
+const localToday = () => { const d=new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`; };
+const FILING_STATUS = {
+  overdue:  {label:"Overdue",       color:B.brick},
+  reminder: {label:"Action Needed", color:B.orange},
+  upcoming: {label:"Due ≤ 90 Days", color:B.gold},
+  ok:       {label:"On Track",      color:"#2E7D32"},
+  none:     {label:"No Date",       color:B.muted},
+};
+const filingStatus = (f, today=localToday()) => {
+  if(!f.nextDue) return "none";
+  if(today > f.nextDue) return "overdue";
+  if(f.reminderDate && today >= f.reminderDate) return "reminder";
+  if(daysBetween(today, f.nextDue) <= 90) return "upcoming";
+  return "ok";
+};
+const filingNeedsAttention = (f) => ["overdue","reminder"].includes(filingStatus(f));
+const nextFilingId = (filings) => {
+  const nums = filings.map(f=>parseInt(String(f.id).replace(/^RF/,""))||0);
+  return "RF" + ((nums.length?Math.max(...nums):0)+1);
+};
+const isUrl = (s) => /^https?:\/\//i.test(s||"");
+
+function FilingForm({filing, filings, onSave, onDelete, onClose}) {
+  const isNew = !filing;
+  const [form, setForm] = useState(filing ? {...filing}
+    : {item:"",agency:"",cadence:"Annual",nextDue:"",reminderDate:"",permitCert:"",website:"",notes:"",lastCompleted:"",history:[]});
+  const f = k => e => setForm(p=>({...p,[k]:e.target.value}));
+  const save = () => {
+    if(!form.item.trim()) { alert("Item is required."); return; }
+    onSave({...form, id: form.id || nextFilingId(filings)});
+  };
+  return (
+    <Modal title={isNew?"Add Regulatory Item":"Edit Regulatory Item"} onClose={onClose} wide>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}>
+        <Field label="Item" col="1 / -1"><Input value={form.item} onChange={f("item")} placeholder="e.g. Scales Certification"/></Field>
+        <Field label="Agency" col="1 / -1"><Input value={form.agency} onChange={f("agency")}/></Field>
+        <Field label="Cadence">
+          <Sel value={form.cadence} onChange={f("cadence")}>
+            {Object.keys(CADENCE_MONTHS).map(c=><option key={c}>{c}</option>)}
+          </Sel>
+        </Field>
+        <Field label="Permit or Cert"><Input value={form.permitCert} onChange={f("permitCert")} placeholder="e.g. In Drive, permit #"/></Field>
+        <Field label="Next Due Date"><Input type="date" value={form.nextDue} onChange={f("nextDue")}/></Field>
+        <Field label="Reminder Date"><Input type="date" value={form.reminderDate} onChange={f("reminderDate")}/></Field>
+        <Field label="Last Completed"><Input type="date" value={form.lastCompleted} onChange={f("lastCompleted")}/></Field>
+        <Field label="Website"><Input value={form.website} onChange={f("website")} placeholder="https://…"/></Field>
+        <Field label="Notes" col="1 / -1"><Textarea value={form.notes} onChange={f("notes")} rows={2}/></Field>
+      </div>
+      <div style={{display:"flex",justifyContent:"space-between",marginTop:8}}>
+        <div>{!isNew && <Btn variant="danger" onClick={()=>{ if(confirm(`Delete "${form.item}"?`)) onDelete(form.id); }}>Delete</Btn>}</div>
+        <div style={{display:"flex",gap:8}}>
+          <Btn variant="secondary" onClick={onClose}>Cancel</Btn>
+          <Btn onClick={save}>Save</Btn>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function MarkFiledModal({filing, onSave, onClose}) {
+  const [filedOn, setFiledOn] = useState(localToday());
+  const [note,    setNote]    = useState("");
+  const months = CADENCE_MONTHS[filing.cadence] ?? 12;
+  const lead   = filing.nextDue && filing.reminderDate ? daysBetween(filing.reminderDate, filing.nextDue) : 30;
+  // Roll the deadline forward on its own calendar (not from the filed date) until it's past the filing
+  let nextDue = filing.nextDue;
+  if(months>0 && nextDue) { do { nextDue = addMonths(nextDue, months); } while(nextDue <= filedOn); }
+  if(months===0) nextDue = "";
+  const reminderDate = nextDue ? addDays(nextDue, -lead) : "";
+  const save = () => onSave({
+    ...filing,
+    nextDue, reminderDate,
+    lastCompleted: filedOn,
+    lastCompletedBy: currentUser(),
+    history: [...(filing.history||[]), {filedOn, dueDate:filing.nextDue||"", by:currentUser(), note}],
+  });
+  return (
+    <Modal title={`Mark Filed — ${filing.item}`} onClose={onClose}>
+      <Field label="Filed / Completed On"><Input type="date" value={filedOn} onChange={e=>setFiledOn(e.target.value)}/></Field>
+      <Field label="Note (optional)"><Input value={note} onChange={e=>setNote(e.target.value)} placeholder="Confirmation #, who filed, where saved…"/></Field>
+      <div style={{background:B.surface2,border:`1px solid ${B.border}`,borderRadius:4,padding:12,fontSize:12,color:B.textDim,marginBottom:16,...sf}}>
+        {months>0
+          ? <>Next due rolls to <strong style={{color:B.text}}>{fmtDate(nextDue)}</strong>, reminder on <strong style={{color:B.text}}>{fmtDate(reminderDate)}</strong> ({lead} days ahead).</>
+          : <>One-time item — next due date will be cleared.</>}
+      </div>
+      <div style={{display:"flex",justifyContent:"flex-end",gap:8}}>
+        <Btn variant="secondary" onClick={onClose}>Cancel</Btn>
+        <Btn variant="teal" onClick={save}>✓ Mark Filed</Btn>
+      </div>
+    </Modal>
+  );
+}
+
+function RegulatoryView({filings, saveFiling, deleteFiling}) {
+  const [search,  setSearch]  = useState("");
+  const [filter,  setFilter]  = useState("All");
+  const [editing, setEditing] = useState(null);   // filing object, or "new"
+  const [filing,  setFiling]  = useState(null);   // for Mark Filed
+  const today = localToday();
+
+  const withStatus = filings.map(f=>({...f, _status:filingStatus(f,today)}));
+  const count = (s) => withStatus.filter(f=>f._status===s).length;
+  const tiles = [
+    {key:"overdue",  label:"Overdue",            value:count("overdue"),  color:B.brick},
+    {key:"reminder", label:"Action Needed",      value:count("reminder"), color:B.orange},
+    {key:"upcoming", label:"Due in 90 Days",     value:count("upcoming"), color:B.gold},
+    {key:"All",      label:"Total Items",        value:filings.length,    color:B.teal},
+  ];
+  const q = search.trim().toLowerCase();
+  const rows = withStatus
+    .filter(f=>filter==="All"||f._status===filter)
+    .filter(f=>!q||[f.id,f.item,f.agency,f.cadence,f.permitCert,f.notes,f.website].some(v=>String(v||"").toLowerCase().includes(q)))
+    .sort((a,b)=>(a.nextDue||"9999").localeCompare(b.nextDue||"9999"));
+
+  const th = {fontSize:10,fontWeight:700,textTransform:"uppercase",letterSpacing:1,color:B.muted,
+    textAlign:"left",padding:"8px 10px",borderBottom:`1px solid ${B.border}`,whiteSpace:"nowrap",...sf};
+  const td = {padding:"10px",borderBottom:`1px solid ${B.border}`,fontSize:12.5,color:B.text,verticalAlign:"top",...sf};
+
+  const dueLabel = (f) => {
+    if(!f.nextDue) return "";
+    const n = daysBetween(today, f.nextDue);
+    return n<0 ? `${-n}d overdue` : n===0 ? "today" : `in ${n}d`;
+  };
+
+  return (
+    <div>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
+        <div>
+          <h2 style={{margin:0,fontSize:18,fontWeight:700,color:B.text,...sf}}>Regulatory Checklist</h2>
+          <div style={{color:B.muted,fontSize:12,...sf}}>Permits, filings, certifications and recurring payments</div>
+        </div>
+        <div style={{display:"flex",gap:8,alignItems:"center"}}>
+          <SearchBox value={search} onChange={setSearch} width={220} placeholder="Search checklist…"/>
+          <Btn onClick={()=>setEditing("new")}>+ Add Item</Btn>
+        </div>
+      </div>
+
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(160px,1fr))",gap:10,marginBottom:16}}>
+        {tiles.map(({key,label,value,color})=>(
+          <button key={key} onClick={()=>setFilter(v=>v===key?"All":key)}
+            style={{textAlign:"left",cursor:"pointer",background:filter===key&&key!=="All"?color+"14":"#fff",
+              border:`1px solid ${filter===key&&key!=="All"?color:B.border}`,borderLeft:`3px solid ${color}`,
+              borderRadius:5,padding:"10px 14px"}}>
+            <div style={{fontSize:10,color:B.muted,textTransform:"uppercase",letterSpacing:1,marginBottom:4,...sf}}>{label}</div>
+            <div style={{fontSize:22,fontWeight:800,color,...sf}}>{value}</div>
+          </button>
+        ))}
+      </div>
+
+      <div style={{background:"#fff",border:`1px solid ${B.border}`,borderRadius:5,overflowX:"auto"}}>
+        <table style={{width:"100%",borderCollapse:"collapse"}}>
+          <thead><tr>
+            <th style={th}>Status</th><th style={th}>Item</th><th style={th}>Agency</th><th style={th}>Cadence</th>
+            <th style={th}>Next Due</th><th style={th}>Reminder</th><th style={th}>Last Filed</th>
+            <th style={th}>Permit / Cert</th><th style={th}></th>
+          </tr></thead>
+          <tbody>
+            {rows.length===0 && <tr><td colSpan={9} style={{...td,textAlign:"center",color:B.muted,padding:30}}>
+              {filings.length===0 ? "No regulatory items yet." : "No items match."}</td></tr>}
+            {rows.map(f=>{
+              const st = FILING_STATUS[f._status];
+              return (
+                <tr key={f.id} style={{background:f._status==="overdue"?B.brick+"08":"transparent"}}>
+                  <td style={td}><Badge color={st.color}>{st.label}</Badge></td>
+                  <td style={{...td,fontWeight:700,minWidth:200}}>
+                    <span style={{color:B.rust,marginRight:6}}>{f.id}</span>{f.item}
+                    {f.website && <div style={{fontWeight:400,fontSize:11,marginTop:2}}>
+                      {isUrl(f.website)
+                        ? <a href={f.website} target="_blank" rel="noreferrer" style={{color:B.teal}}>{f.website.replace(/^https?:\/\//,"").replace(/\/$/,"")} ↗</a>
+                        : <span style={{color:B.muted}}>{f.website}</span>}
+                    </div>}
+                    {f.notes && <div style={{fontWeight:400,fontSize:11,color:B.muted,marginTop:2}}>{f.notes}</div>}
+                  </td>
+                  <td style={{...td,color:B.textDim,minWidth:160}}>{f.agency}</td>
+                  <td style={td}>{f.cadence}</td>
+                  <td style={{...td,whiteSpace:"nowrap"}}>
+                    <div style={{fontWeight:700}}>{fmtDate(f.nextDue)}</div>
+                    <div style={{fontSize:11,color:st.color,fontWeight:700}}>{dueLabel(f)}</div>
+                  </td>
+                  <td style={{...td,whiteSpace:"nowrap",color:B.textDim}}>{fmtDate(f.reminderDate)}</td>
+                  <td style={{...td,whiteSpace:"nowrap",color:B.textDim}}>
+                    {fmtDate(f.lastCompleted)}
+                    {f.lastCompletedBy && <div style={{fontSize:11,color:B.muted}}>{f.lastCompletedBy}</div>}
+                  </td>
+                  <td style={{...td,color:B.textDim}}>{f.permitCert||"—"}</td>
+                  <td style={{...td,whiteSpace:"nowrap",textAlign:"right"}}>
+                    <Btn variant="teal" style={{padding:"3px 10px",fontSize:11,marginRight:6}} onClick={()=>setFiling(f)}>✓ Filed</Btn>
+                    <Btn variant="secondary" style={{padding:"3px 10px",fontSize:11}} onClick={()=>setEditing(f)}>Edit</Btn>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {editing && <FilingForm filing={editing==="new"?null:editing} filings={filings}
+        onSave={f=>{ saveFiling(f); setEditing(null); }}
+        onDelete={id=>{ deleteFiling(id); setEditing(null); }}
+        onClose={()=>setEditing(null)}/>}
+      {filing && <MarkFiledModal filing={filing}
+        onSave={f=>{ saveFiling(f); setFiling(null); }}
+        onClose={()=>setFiling(null)}/>}
+    </div>
+  );
+}
+
 // ─── COMPLETED VIEW ───────────────────────────────────────────────────────────
 function CompletedView({tasks, setTasks}) {
   const [filterType,setFilterType] = useState("All");
@@ -2055,7 +2274,7 @@ function PMRegisterView({pmItems, setPMItems, tasks, setTasks, partsData, setPar
 
 // ─── SIDEBAR ─────────────────────────────────────────────────────────────────
 const REGISTER_TABS = ["projects","pm","repairs","compliance"];
-function Sidebar({activeTab, setActiveTab, inboxCount}) {
+function Sidebar({activeTab, setActiveTab, inboxCount, regAlertCount}) {
   const [registersOpen, setRegistersOpen] = useState(REGISTER_TABS.includes(activeTab));
 
   const itemStyle = (id, indent=14) => ({
@@ -2099,6 +2318,7 @@ function Sidebar({activeTab, setActiveTab, inboxCount}) {
         <Item id="repairs"    label="Repairs"      indent={30}/>
         <Item id="compliance" label="Compliance"   indent={30}/>
       </>}
+      <Item id="regulatory" label="⚖️ Regulatory" badge={regAlertCount}/>
       <Item id="completed" label="✅ Completed"/>
     </div>
   );
@@ -2238,6 +2458,7 @@ export default function App({user, idToken, accessToken}) {
   const [showAddTask, setShowAddTask] = useState(false);
   const [syncLabel,   setSyncLabel]   = useState("●  Synced");
   const [loading,     setLoading]     = useState(true);
+  const [filings,     setFilingsRaw]  = useState([]);
 
   // ── Persist to Supabase ──────────────────────────────────────────────────────
   const pendingTasks = useRef({});
@@ -2450,6 +2671,18 @@ export default function App({user, idToken, accessToken}) {
     setScheduleTask(null);
   };
 
+  const saveFiling = useCallback((f)=>{
+    setFilingsRaw(prev=>prev.some(x=>x.id===f.id)?prev.map(x=>x.id===f.id?f:x):[...prev,f]);
+    setSyncLabel("● Saving…");
+    db.saveFiling(f).then(()=>setSyncLabel("●  Synced"))
+      .catch(e=>{ console.error("Filing save failed:",e); setSyncLabel("⚠ Save error"); });
+  },[]);
+  const deleteFiling = useCallback((id)=>{
+    setFilingsRaw(prev=>prev.filter(x=>x.id!==id));
+    db.deleteFiling(id).catch(e=>console.error("Filing delete failed:",e));
+  },[]);
+  const regAlertCount = filings.filter(filingNeedsAttention).length;
+
   const inboxCount = tasks.filter(t=>t.status==="Inbox").length;
   const safeSettings = settings||DEFAULT_SETTINGS;
 
@@ -2496,7 +2729,17 @@ export default function App({user, idToken, accessToken}) {
       }
     });
 
-    return ()=>{ db.unsubscribe(taskSub); db.unsubscribe(pmSub); };
+    // Regulatory Checklist loads separately so a missing table never blocks the rest of the app
+    db.getFilings().then(setFilingsRaw).catch(e=>console.warn("Regulatory checklist not loaded (run migration 0003?):", e.message||e));
+    const filingSub = db.subscribeToFilings(({eventType, new:newRow, old:oldRow})=>{
+      setFilingsRaw(prev=>{
+        if(eventType==='DELETE') return prev.filter(f=>f.id!==oldRow.id);
+        const f = filingFromRow(newRow);
+        return prev.some(x=>x.id===f.id) ? prev.map(x=>x.id===f.id?f:x) : [...prev,f];
+      });
+    });
+
+    return ()=>{ db.unsubscribe(taskSub); db.unsubscribe(pmSub); db.unsubscribe(filingSub); };
   },[pullFromDB]);
 
 
@@ -2541,7 +2784,7 @@ export default function App({user, idToken, accessToken}) {
 
       {/* Sidebar + content — sidebar stays fixed, only content scrolls */}
       <div style={{flex:1,display:"flex",overflow:"hidden"}}>
-        <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} inboxCount={inboxCount}/>
+        <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} inboxCount={inboxCount} regAlertCount={regAlertCount}/>
         <div style={{flex:1,overflowY:"auto"}}>
           <div style={{padding:24}}>
             {activeTab==="inbox"     && <InboxView tasks={tasks} setTasks={setTasks} settings={safeSettings} onEdit={setEditTask}/>}
@@ -2552,6 +2795,7 @@ export default function App({user, idToken, accessToken}) {
             {activeTab==="repairs"   && <RepairsView tasks={tasks} setTasks={setTasks} onEdit={setEditTask}/>}
             {activeTab==="compliance"&& <ComplianceView tasks={tasks} setTasks={setTasks} onEdit={setEditTask}/>}
             {activeTab==="completed" && <CompletedView tasks={tasks} setTasks={setTasks}/>}
+            {activeTab==="regulatory"&& <RegulatoryView filings={filings} saveFiling={saveFiling} deleteFiling={deleteFiling}/>}
           </div>
         </div>
       </div>

@@ -95,6 +95,37 @@ const pmFromRow = (r) => ({
   formUrl:      r.form_url,
 })
 
+export const filingFromRow = (r) => ({
+  id:              r.id,
+  item:            r.item || '',
+  agency:          r.agency || '',
+  cadence:         r.cadence || 'Annual',
+  nextDue:         r.next_due ? r.next_due.slice(0,10) : '',
+  reminderDate:    r.reminder_date ? r.reminder_date.slice(0,10) : '',
+  permitCert:      r.permit_cert || '',
+  website:         r.website || '',
+  notes:           r.notes || '',
+  lastCompleted:   r.last_completed ? r.last_completed.slice(0,10) : '',
+  lastCompletedBy: r.last_completed_by || '',
+  history:         Array.isArray(r.history) ? r.history : [],
+})
+
+const filingToRow = (f) => ({
+  id:                f.id,
+  item:              f.item || '',
+  agency:            f.agency || '',
+  cadence:           f.cadence || 'Annual',
+  next_due:          f.nextDue || null,
+  reminder_date:     f.reminderDate || null,
+  permit_cert:       f.permitCert || '',
+  website:           f.website || '',
+  notes:             f.notes || '',
+  last_completed:    f.lastCompleted || null,
+  last_completed_by: f.lastCompletedBy || '',
+  history:           f.history || [],
+  updated_at:        new Date().toISOString(),
+})
+
 // ── Tasks API ─────────────────────────────────────────────────────────────────
 export const db = {
   // Get all tasks
@@ -252,6 +283,35 @@ export const db = {
     return supabase
       .channel('pm-changes')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pm_register' }, callback)
+      .subscribe()
+  },
+
+  // ── Regulatory Checklist (recurring permits / filings) ──────────────────────
+  async getFilings() {
+    const { data, error } = await supabase
+      .from('regulatory_filings')
+      .select('*')
+      .order('next_due', { ascending: true, nullsFirst: false })
+    if (error) throw error
+    return (data || []).map(filingFromRow)
+  },
+
+  async saveFiling(f) {
+    const { error } = await supabase
+      .from('regulatory_filings')
+      .upsert(filingToRow(f), { onConflict: 'id' })
+    if (error) throw error
+  },
+
+  async deleteFiling(id) {
+    const { error } = await supabase.from('regulatory_filings').delete().eq('id', id)
+    if (error) throw error
+  },
+
+  subscribeToFilings(callback) {
+    return supabase
+      .channel('filings-changes')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'regulatory_filings' }, callback)
       .subscribe()
   },
 
